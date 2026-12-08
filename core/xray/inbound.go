@@ -63,14 +63,7 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 	ipAddress := net.ParseAddress(option.ListenIP)
 	in.ListenOn = &coreConf.Address{Address: ipAddress}
 	// Set SniffingConfig
-	sniffingConfig := &coreConf.SniffingConfig{
-		Enabled:      true,
-		DestOverride: coreConf.StringList{"http", "tls"},
-	}
-	if option.XrayOptions.DisableSniffing {
-		sniffingConfig.Enabled = false
-	}
-	in.SniffingConfig = sniffingConfig
+	in.SniffingConfig = buildSniffingConfig(option.XrayOptions)
 	// Ensure StreamSetting is initialized before accessing sub-fields
 	if in.StreamSetting == nil {
 		t := coreConf.TransportProtocol(network)
@@ -660,4 +653,27 @@ func buildHysteria2(option *conf.Options, nodeInfo *panel.NodeInfo, inbound *cor
 		return fmt.Errorf("marshal hysteria2 settings error: %s", err)
 	}
 	return nil
+}
+
+// buildSniffingConfig returns the inbound sniffing settings. HTTP Host and
+// TLS SNI always rewrite the target so domain routing rules apply to TCP.
+// EnableQuicSniffing adds "quic": xray then reads the SNI from a client's
+// QUIC Initial and rewrites the UDP target too, so QUIC traffic (HTTP/3 to
+// ChatGPT, Google and so on) follows the same domain rules instead of
+// falling through to the IP-only rules.
+func buildSniffingConfig(opt *conf.XrayOptions) *coreConf.SniffingConfig {
+	sniffing := &coreConf.SniffingConfig{
+		Enabled:      true,
+		DestOverride: coreConf.StringList{"http", "tls"},
+	}
+	if opt == nil {
+		return sniffing
+	}
+	if opt.DisableSniffing {
+		sniffing.Enabled = false
+	}
+	if opt.EnableQuicSniffing {
+		sniffing.DestOverride = append(sniffing.DestOverride, "quic")
+	}
+	return sniffing
 }

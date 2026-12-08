@@ -319,6 +319,7 @@ AnyTLS 时会强制进入证书配置）。
 | `DNSType` | DNS 策略：`AsIs` / `UseIP` / `UseIPv4` / `UseIPv6`，仅在 `EnableDNS` 为 true 时生效（作用于节点默认 freedom 出站） |
 | `EnableProxyProtocol` | 启用 Proxy Protocol（反代场景） |
 | `DisableSniffing` | 禁用协议嗅探 |
+| `EnableQuicSniffing` | 同时嗅探 QUIC（UDP）握手里的域名并按域名路由，默认关闭。关闭时 QUIC 只按 IP/端口规则走 |
 | `EnableFallback` | 启用回落（Vless/Trojan） |
 | `DisableCDNRealIP` | 关闭 CDN 回源真实 IP（见下文，默认开启） |
 | `Hysteria2QuicParams` | Xray 内核 hysteria2 节点的 QUIC 参数（接收窗口 / 空闲超时 / 并发流上限），见「内存与性能调优」 |

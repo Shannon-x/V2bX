@@ -97,6 +97,7 @@ type XrayOptions struct {
 	EnableTFO           bool                    `json:"EnableTFO"`
 	DisableIVCheck      bool                    `json:"DisableIVCheck"`
 	DisableSniffing     bool                    `json:"DisableSniffing"`
+	EnableQuicSniffing  bool                    `json:"EnableQuicSniffing"`
 	EnableFallback      bool                    `json:"EnableFallback"`
 	FallBackConfigs     []FallBackConfigForXray `json:"FallBackConfigs"`
 	// TrustedXForwardedFor lists header names whose presence marks a request

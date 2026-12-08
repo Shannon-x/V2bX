@@ -290,3 +290,38 @@ func TestXrayConnectionDefaults(t *testing.T) {
 		t.Fatalf("policy not derived from defaults: %+v", p)
 	}
 }
+
+func TestBuildSniffingConfigQuicIsOptIn(t *testing.T) {
+	cases := []struct {
+		name    string
+		opt     *conf.XrayOptions
+		enabled bool
+		want    []string
+	}{
+		{"nil options", nil, true, []string{"http", "tls"}},
+		{"default", conf.NewXrayOptions(), true, []string{"http", "tls"}},
+		{"quic on", &conf.XrayOptions{EnableQuicSniffing: true}, true, []string{"http", "tls", "quic"}},
+		{"sniffing off", &conf.XrayOptions{DisableSniffing: true}, false, []string{"http", "tls"}},
+	}
+	for _, c := range cases {
+		got := buildSniffingConfig(c.opt)
+		if got.Enabled != c.enabled {
+			t.Fatalf("%s: Enabled = %v, want %v", c.name, got.Enabled, c.enabled)
+		}
+		if !reflect.DeepEqual([]string(got.DestOverride), c.want) {
+			t.Fatalf("%s: DestOverride = %v, want %v", c.name, got.DestOverride, c.want)
+		}
+	}
+}
+
+// The local config file spells the option at node level, next to
+// DisableSniffing; make sure it reaches XrayOptions.
+func TestEnableQuicSniffingParsesFromNodeConfig(t *testing.T) {
+	var opt conf.Options
+	if err := json.Unmarshal([]byte(`{"Core":"xray","EnableQuicSniffing":true}`), &opt); err != nil {
+		t.Fatal(err)
+	}
+	if opt.XrayOptions == nil || !opt.XrayOptions.EnableQuicSniffing {
+		t.Fatalf("EnableQuicSniffing not parsed: %+v", opt.XrayOptions)
+	}
+}

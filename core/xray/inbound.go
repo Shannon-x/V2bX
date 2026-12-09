@@ -192,10 +192,25 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 		if xver == 0 {
 			xver = v.RealityConfig.Xver
 		}
-		d, err := json.Marshal(fmt.Sprintf(
-			"%s:%s",
-			dest,
-			v.TlsSettings.ServerPort))
+		destAddr := fmt.Sprintf("%s:%s", dest, v.TlsSettings.ServerPort)
+		serverNames := []string{v.TlsSettings.ServerName}
+		if len(v.TlsSettings.ExtraNames) > 0 {
+			// Temporary migration aid: Xray REALITY has a single Dest, so a
+			// local SNI router stands in as Dest and sends each accepted name
+			// to its own destination; any other name is closed undialed.
+			routes, names, err := realityRoutes(v.TlsSettings.ServerName, destAddr,
+				v.TlsSettings.ServerPort, v.TlsSettings.ExtraNames)
+			if err != nil {
+				return nil, err
+			}
+			local, err := startSNIRouter(tag, routes, xver != 0)
+			if err != nil {
+				return nil, fmt.Errorf("start reality sni router error: %s", err)
+			}
+			destAddr = local
+			serverNames = names
+		}
+		d, err := json.Marshal(destAddr)
 		if err != nil {
 			return nil, fmt.Errorf("marshal reality dest error: %s", err)
 		}
@@ -204,7 +219,7 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 			Dest:         d,
 			Xver:         xver,
 			Show:         false,
-			ServerNames:  []string{v.TlsSettings.ServerName},
+			ServerNames:  serverNames,
 			PrivateKey:   v.TlsSettings.PrivateKey,
 			MinClientVer: minClientVer,
 			MaxClientVer: v.RealityConfig.MaxClientVer,

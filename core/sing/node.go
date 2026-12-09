@@ -90,6 +90,11 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 	case panel.Reality:
 		tls.Enabled = true
 		v := info.VAllss
+		if len(v.TlsSettings.ExtraNames) > 0 {
+			// Only the Xray core routes extra REALITY names; serving just the
+			// main name here would silently cut off clients on the old names.
+			return option.Inbound{}, fmt.Errorf("reality extra_names is only supported by the xray core")
+		}
 		tls.ServerName = v.TlsSettings.ServerName
 		port, _ := strconv.Atoi(v.TlsSettings.ServerPort)
 		var dest string

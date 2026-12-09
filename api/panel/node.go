@@ -94,6 +94,9 @@ type TlsSettings struct {
 	PrivateKey  string `json:"private_key"`
 	Mldsa65Seed string `json:"mldsa65Seed"`
 	Xver        uint64 `json:"xver,string"`
+	// ExtraNames 是换 REALITY 目标站时的临时过渡字段：节点除 server_name 外还认
+	// 这些名字，每个名字的未认证连接转给自己的 dest。不写或为空时行为不变。
+	ExtraNames []RealityExtraName `json:"extra_names,omitempty"`
 
 	// 证书相关。面板把节点的 cert_config 合并进 tls_settings 下发，
 	// 对齐 v2node 的字段命名（api/v2board/node.go 里的 TlsSettings）。
@@ -113,6 +116,13 @@ type TlsSettings struct {
 	RejectUnknownSni any    `json:"reject_unknown_sni"`
 	// 面板算好的证书指纹，节点侧只用来在日志里做一致性核对
 	PinnedPeerCertSha256 string `json:"pinned_peer_cert_sha256"`
+}
+
+// RealityExtraName 是 REALITY 节点额外认的一个名字和它的目标站。
+// Dest 写成 host 或 host:port，不写端口时用 server_port。
+type RealityExtraName struct {
+	ServerName string `json:"server_name"`
+	Dest       string `json:"dest"`
 }
 
 // CertInfo 是面板下发的证书信息在节点侧的归一化形式。

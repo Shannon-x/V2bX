@@ -76,6 +76,7 @@ func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 	}
 	err = c.addInbound(inboundConfig)
 	if err != nil {
+		stopSNIRouter(tag)
 		return fmt.Errorf("add inbound error: %s", err)
 	}
 
@@ -254,6 +255,7 @@ func (c *Xray) DelNode(tag string) error {
 	if err := c.removeInbound(tag); err != nil {
 		return fmt.Errorf("remove in error: %s", err)
 	}
+	stopSNIRouter(tag)
 	if err := c.removeOutbound(tag); err != nil {
 		return fmt.Errorf("remove out error: %s", err)
 	}

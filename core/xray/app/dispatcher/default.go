@@ -77,6 +77,26 @@ func isLegacyMuxCarrier(ctx context.Context, destination net.Destination) bool {
 	return true
 }
 
+// bothWaysReader is what getLink registers with the LinkManager, so that
+// removing a user ends the link in both directions.
+//
+// The registered writer and reader are both the uplink (client to target).
+// Closing those alone stopped the upload, but the outbound kept copying the
+// target's answer into the downlink pipe and the inbound kept sending it on:
+// a download that was running when the user was removed ran to its end, and
+// was no longer billed. DispatchLink never had this, there the registered
+// writer is the one towards the client.
+type bothWaysReader struct {
+	buf.Reader
+	downlink *pipe.Reader
+}
+
+// Interrupt implements common.Interruptible.
+func (r bothWaysReader) Interrupt() {
+	common.Interrupt(r.Reader)
+	r.downlink.Interrupt()
+}
+
 type cachedReader struct {
 	sync.Mutex
 	reader buf.TimeoutReader
@@ -248,7 +268,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			lm = lmActual.(*LinkManager)
 		}
 		managedWriter := newManagedWriter(uplinkWriter, lm)
-		lm.AddLink(managedWriter, outboundLink.Reader)
+		lm.AddLink(managedWriter, bothWaysReader{Reader: outboundLink.Reader, downlink: downlinkReader})
 		inboundLink.Writer = managedWriter
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3

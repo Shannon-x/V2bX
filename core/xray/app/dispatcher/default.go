@@ -33,6 +33,18 @@ import (
 
 var errSniffingTimeout = errors.New("timeout on sniffing")
 
+// nativeReader is the same interface xray-core's own dispatcher checks for.
+// Since xray-core e17392a (2026-11-24) Mux.Cool lives inside the VLESS and
+// VMess inbounds, and every sub-connection reaches DispatchLink with a reader
+// that does its own timed reads, interruption and uplink accounting. Such a
+// reader must not be put behind buf.TimeoutWrapperReader: the wrapper is not
+// interruptible, so the outbound could no longer abort the sub-connection.
+type nativeReader interface {
+	buf.TimeoutReader
+	common.Interruptible
+	SetUplinkCounter(stats.Counter)
+}
+
 type cachedReader struct {
 	sync.Mutex
 	reader buf.TimeoutReader
@@ -93,9 +105,7 @@ func (r *cachedReader) Interrupt() {
 		r.cache = buf.ReleaseMulti(r.cache)
 	}
 	r.Unlock()
-	if p, ok := r.reader.(*pipe.Reader); ok {
-		p.Interrupt()
-	}
+	common.Interrupt(r.reader)
 }
 
 // DefaultDispatcher is a default implementation of Dispatcher.
@@ -399,12 +409,19 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		}
 
 		ts := t.GetCounter(user.Email)
-		// W6 / B3: dirty-marker wiring (see getLink for rationale).
-		outbound.Reader = &CounterReader{
-			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
-			Counter: &ts.UpCounter,
-			Parent:  t,
-			UUID:    user.Email,
+		if reader, ok := outbound.Reader.(nativeReader); ok {
+			// Mux.Cool sub-connection: the reader counts the uplink itself
+			// and credits it to whatever counter it is given, so hand it
+			// this user's counter and leave the reader as it is.
+			reader.SetUplinkCounter(&counter.XrayTrafficCounter{V: &ts.UpCounter, Parent: t, UUID: user.Email})
+		} else {
+			// W6 / B3: dirty-marker wiring (see getLink for rationale).
+			outbound.Reader = &CounterReader{
+				Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
+				Counter: &ts.UpCounter,
+				Parent:  t,
+				UUID:    user.Email,
+			}
 		}
 		lm.AddLink(managedWriter, outbound.Reader)
 		// Outermost writer, so freedom's splice path can find it. VLESS

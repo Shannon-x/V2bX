@@ -46,6 +46,30 @@ func (w *ManagedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (w *ManagedWriter) Close() error {
+	if prev := w.detach(); prev != nil {
+		return common.Close(prev.w)
+	}
+	return nil
+}
+
+// Interrupt implements common.Interruptible: it aborts the underlying writer
+// instead of closing it cleanly, and takes the link out of the LinkManager.
+//
+// xray-core ends a failed link with common.Interrupt(link.Writer). Without
+// this method the call stopped at ManagedWriter: the writer underneath was
+// never told, and the link stayed in the LinkManager until the user was
+// removed. A Mux.Cool sub-connection depends on the interrupt to send its
+// "ended with an error" frame, so a client whose target could not be reached
+// was left waiting.
+func (w *ManagedWriter) Interrupt() {
+	if prev := w.detach(); prev != nil {
+		common.Interrupt(prev.w)
+	}
+}
+
+// detach makes the one-shot transition to the closed state and returns the
+// writer that was in place, or nil when it was already closed.
+func (w *ManagedWriter) detach() *bufWriterHolder {
 	w.closeMu.Lock()
 	if w.closed {
 		w.closeMu.Unlock()
@@ -60,10 +84,7 @@ func (w *ManagedWriter) Close() error {
 	if manager != nil {
 		manager.RemoveWriter(w)
 	}
-	if prev != nil {
-		return common.Close(prev.w)
-	}
-	return nil
+	return prev
 }
 
 type LinkManager struct {

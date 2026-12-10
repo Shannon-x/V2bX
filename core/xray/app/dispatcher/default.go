@@ -27,11 +27,75 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
 var errSniffingTimeout = errors.New("timeout on sniffing")
+
+// nativeReader is the same interface xray-core's own dispatcher checks for.
+// Since xray-core e17392a (2026-11-24) Mux.Cool lives inside the VLESS and
+// VMess inbounds, and every sub-connection reaches DispatchLink with a reader
+// that does its own timed reads, interruption and uplink accounting. Such a
+// reader must not be put behind buf.TimeoutWrapperReader: the wrapper is not
+// interruptible, so the outbound could no longer abort the sub-connection.
+type nativeReader interface {
+	buf.TimeoutReader
+	common.Interruptible
+	SetUplinkCounter(stats.Counter)
+}
+
+// legacyMuxAddress is the pseudo destination an Xray client older than
+// 2026-11-24 asks for when its outbound has "mux" turned on and the protocol
+// has no Mux command of its own (Trojan, Shadowsocks): the connection to
+// v1.mux.cool is a Mux.Cool carrier, not something to dial.
+var legacyMuxAddress = net.DomainAddress("v1.mux.cool")
+
+// isLegacyMuxCarrier reports whether a request is such a carrier.
+//
+// Until xray-core e17392a every inbound's dispatcher was wrapped in
+// mux.Server, which took these requests. Since then only the VLESS and VMess
+// inbounds accept Mux.Cool (by command, never reaching here), and a carrier
+// arriving over Trojan or Shadowsocks would be dialed as a real host, fail,
+// and leave that client with no working connection at all. The check below
+// keeps those clients working, for the protocols where the old client could
+// send one.
+func isLegacyMuxCarrier(ctx context.Context, destination net.Destination) bool {
+	if destination.Network != net.Network_TCP || destination.Address != legacyMuxAddress {
+		return false
+	}
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || (inbound.Name != "trojan" && !strings.HasPrefix(inbound.Name, "shadowsocks")) {
+		return false
+	}
+	// The Mux worker panics on a session that already carries attributes.
+	// Neither protocol sets any; refuse rather than rely on that.
+	if content := session.ContentFromContext(ctx); content != nil && content.Attributes != nil {
+		return false
+	}
+	return true
+}
+
+// bothWaysReader is what getLink registers with the LinkManager, so that
+// removing a user ends the link in both directions.
+//
+// The registered writer and reader are both the uplink (client to target).
+// Closing those alone stopped the upload, but the outbound kept copying the
+// target's answer into the downlink pipe and the inbound kept sending it on:
+// a download that was running when the user was removed ran to its end, and
+// was no longer billed. DispatchLink never had this, there the registered
+// writer is the one towards the client.
+type bothWaysReader struct {
+	buf.Reader
+	downlink *pipe.Reader
+}
+
+// Interrupt implements common.Interruptible.
+func (r bothWaysReader) Interrupt() {
+	common.Interrupt(r.Reader)
+	r.downlink.Interrupt()
+}
 
 type cachedReader struct {
 	sync.Mutex
@@ -93,9 +157,7 @@ func (r *cachedReader) Interrupt() {
 		r.cache = buf.ReleaseMulti(r.cache)
 	}
 	r.Unlock()
-	if p, ok := r.reader.(*pipe.Reader); ok {
-		p.Interrupt()
-	}
+	common.Interrupt(r.reader)
 }
 
 // DefaultDispatcher is a default implementation of Dispatcher.
@@ -206,7 +268,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			lm = lmActual.(*LinkManager)
 		}
 		managedWriter := newManagedWriter(uplinkWriter, lm)
-		lm.AddLink(managedWriter, outboundLink.Reader)
+		lm.AddLink(managedWriter, bothWaysReader{Reader: outboundLink.Reader, downlink: downlinkReader})
 		inboundLink.Writer = managedWriter
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
@@ -271,6 +333,16 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
+	if isLegacyMuxCarrier(ctx, destination) {
+		// As mux.Server.Dispatch did: the carrier itself is not a billed
+		// connection, each sub-connection is (through dispatchLink, with the
+		// user's limits and counters).
+		opt := pipe.OptionsFromContext(ctx)
+		uplinkReader, uplinkWriter := pipe.New(opt...)
+		downlinkReader, downlinkWriter := pipe.New(opt...)
+		multiplex.NewServerWorker(ctx, d.dispatchLink, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+		return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+	}
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
 		outbounds = []*session.Outbound{{}}
@@ -334,6 +406,17 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 
 // DispatchLink implements routing.Dispatcher.
 func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
+	if destination.IsValid() && isLegacyMuxCarrier(ctx, destination) {
+		worker := multiplex.NewServerWorker(ctx, d.dispatchLink, outbound)
+		<-worker.WaitClosed()
+		return nil
+	}
+	return d.dispatchLink(ctx, destination, outbound)
+}
+
+// dispatchLink is DispatchLink without the legacy Mux.Cool check, so a
+// sub-connection of such a carrier cannot open a carrier of its own.
+func (d *DefaultDispatcher) dispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
@@ -399,12 +482,19 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		}
 
 		ts := t.GetCounter(user.Email)
-		// W6 / B3: dirty-marker wiring (see getLink for rationale).
-		outbound.Reader = &CounterReader{
-			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
-			Counter: &ts.UpCounter,
-			Parent:  t,
-			UUID:    user.Email,
+		if reader, ok := outbound.Reader.(nativeReader); ok {
+			// Mux.Cool sub-connection: the reader counts the uplink itself
+			// and credits it to whatever counter it is given, so hand it
+			// this user's counter and leave the reader as it is.
+			reader.SetUplinkCounter(&counter.XrayTrafficCounter{V: &ts.UpCounter, Parent: t, UUID: user.Email})
+		} else {
+			// W6 / B3: dirty-marker wiring (see getLink for rationale).
+			outbound.Reader = &CounterReader{
+				Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
+				Counter: &ts.UpCounter,
+				Parent:  t,
+				UUID:    user.Email,
+			}
 		}
 		lm.AddLink(managedWriter, outbound.Reader)
 		// Outermost writer, so freedom's splice path can find it. VLESS

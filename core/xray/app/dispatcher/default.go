@@ -27,6 +27,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
@@ -43,6 +44,37 @@ type nativeReader interface {
 	buf.TimeoutReader
 	common.Interruptible
 	SetUplinkCounter(stats.Counter)
+}
+
+// legacyMuxAddress is the pseudo destination an Xray client older than
+// 2026-11-24 asks for when its outbound has "mux" turned on and the protocol
+// has no Mux command of its own (Trojan, Shadowsocks): the connection to
+// v1.mux.cool is a Mux.Cool carrier, not something to dial.
+var legacyMuxAddress = net.DomainAddress("v1.mux.cool")
+
+// isLegacyMuxCarrier reports whether a request is such a carrier.
+//
+// Until xray-core e17392a every inbound's dispatcher was wrapped in
+// mux.Server, which took these requests. Since then only the VLESS and VMess
+// inbounds accept Mux.Cool (by command, never reaching here), and a carrier
+// arriving over Trojan or Shadowsocks would be dialed as a real host, fail,
+// and leave that client with no working connection at all. The check below
+// keeps those clients working, for the protocols where the old client could
+// send one.
+func isLegacyMuxCarrier(ctx context.Context, destination net.Destination) bool {
+	if destination.Network != net.Network_TCP || destination.Address != legacyMuxAddress {
+		return false
+	}
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || (inbound.Name != "trojan" && !strings.HasPrefix(inbound.Name, "shadowsocks")) {
+		return false
+	}
+	// The Mux worker panics on a session that already carries attributes.
+	// Neither protocol sets any; refuse rather than rely on that.
+	if content := session.ContentFromContext(ctx); content != nil && content.Attributes != nil {
+		return false
+	}
+	return true
 }
 
 type cachedReader struct {
@@ -281,6 +313,16 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
+	if isLegacyMuxCarrier(ctx, destination) {
+		// As mux.Server.Dispatch did: the carrier itself is not a billed
+		// connection, each sub-connection is (through dispatchLink, with the
+		// user's limits and counters).
+		opt := pipe.OptionsFromContext(ctx)
+		uplinkReader, uplinkWriter := pipe.New(opt...)
+		downlinkReader, downlinkWriter := pipe.New(opt...)
+		multiplex.NewServerWorker(ctx, d.dispatchLink, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+		return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+	}
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
 		outbounds = []*session.Outbound{{}}
@@ -344,6 +386,17 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 
 // DispatchLink implements routing.Dispatcher.
 func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
+	if destination.IsValid() && isLegacyMuxCarrier(ctx, destination) {
+		worker := multiplex.NewServerWorker(ctx, d.dispatchLink, outbound)
+		<-worker.WaitClosed()
+		return nil
+	}
+	return d.dispatchLink(ctx, destination, outbound)
+}
+
+// dispatchLink is DispatchLink without the legacy Mux.Cool check, so a
+// sub-connection of such a carrier cannot open a carrier of its own.
+func (d *DefaultDispatcher) dispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
